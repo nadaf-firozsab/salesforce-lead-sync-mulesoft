@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:salesforce="http://www.mulesoft.org/schema/mule/salesforce"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/salesforce http://www.mulesoft.org/schema/mule/salesforce/current/mule-salesforce.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <!-- HTTP Listener Config -->
+    <http:listener-config name="HTTP_Listener_config" doc:name="HTTP Listener config">
+        <http:listener-connection host="0.0.0.0" port="8081"/>
+    </http:listener-config>
+
+    <!-- Salesforce Config -->
+    <salesforce:sfdc-config name="Salesforce_Config" doc:name="Salesforce Config">
+        <salesforce:basic-connection
+            username="${salesforce.username}"
+            password="${salesforce.password}"
+            securityToken="${salesforce.token}"
+            url="${salesforce.url}"/>
+    </salesforce:sfdc-config>
+
+    <!-- ==================== CREATE LEAD FLOW ==================== -->
+    <flow name="createLeadFlow" doc:name="Create Lead Flow">
+        <http:listener config-ref="HTTP_Listener_config" path="/api/leads" allowedMethods="POST" doc:name="POST /api/leads"/>
+
+        <!-- Validate incoming payload -->
+        <ee:transform doc:name="Validate and Transform Input">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+                %dw 2.0
+                output application/java
+                ---
+                {
+                    FirstName:  payload.firstName,
+                    LastName:   payload.lastName,
+                    Email:      payload.email,
+                    Company:    payload.company,
+                    Phone:      payload.phone default "",
+                    LeadSource: payload.leadSource default "Web",
+                    Status:     "Open - Not Contacted"
+                }
+                ]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Check for duplicate lead by email -->
+        <salesforce:query config-ref="Salesforce_Config" doc:name="Check Duplicate Email">
+            <salesforce:salesforce-query>SELECT Id, Email FROM Lead WHERE Email = ':email' LIMIT 1</salesforce:salesforce-query>
+            <salesforce:parameters>#[{ email: payload.Email }]</salesforce:parameters>
+        </salesforce:query>
+
+        <choice doc:name="Duplicate Check">
+            <when expression="#[sizeOf(payload) > 0]">
+                <!-- Duplicate found - update existing lead -->
+                <ee:transform doc:name="Prepare Update Payload">
+                    <ee:message>
+                        <ee:set-variable variableName="existingLeadId"><![CDATA[%dw 2.0 output application/java --- payload[0].Id]]></ee:set-variable>
+                    </ee:message>
+                </ee:transform>
+
+                <salesforce:update config-ref="Salesforce_Config" type="Lead" doc:name="Update Existing Lead">
+                    <salesforce:records>#[[{
+                        Id: vars.existingLeadId,
+                        Phone: attributes.queryParams.phone default "",
+                        LeadSource: "Web - Updated"
+                    }]]</salesforce:records>
+                </salesforce:update>
+
+                <ee:transform doc:name="Duplicate Response">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+                        %dw 2.0
+                        output application/json
+                        ---
+                        {
+                            status: "updated",
+                            message: "Lead already exists. Record updated.",
+                            leadId: vars.existingLeadId
+                        }
+                        ]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                <http:listener config-ref="HTTP_Listener_config" path="/dummy" doc:name="Set Status 200">
+                    <!-- status code handled below -->
+                </http:listener>
+            </when>
+            <otherwise>
+                <!-- No duplicate - create new lead -->
+                <salesforce:create config-ref="Salesforce_Config" type="Lead" doc:name="Create New Lead">
+                    <salesforce:records>#[[payload]]</salesforce:records>
+                </salesforce:create>
+
+                <ee:transform doc:name="Success Response">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+                        %dw 2.0
+                        output application/json
+                        ---
+                        {
+                            status: "created",
+                            message: "Lead created successfully in Salesforce.",
+                            leadId: payload[0].id
+                        }
+                        ]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <!-- Global error handler -->
+        <error-handler>
+            <on-error-propagate type="SALESFORCE:INVALID_INPUT" doc:name="Invalid Input Error">
+                <ee:transform doc:name="400 Bad Request">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+                        %dw 2.0
+                        output application/json
+                        ---
+                        { status: 400, error: "Invalid input data", detail: error.description }
+                        ]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus">400</ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="ANY" doc:name="Generic Error">
+                <ee:transform doc:name="500 Internal Error">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+                        %dw 2.0
+                        output application/json
+                        ---
+                        { status: 500, error: "Internal Server Error", detail: error.description }
+                        ]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus">500</ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+    <!-- ==================== GET LEAD FLOW ==================== -->
+    <flow name="getLeadFlow" doc:name="Get Lead Flow">
+        <http:listener config-ref="HTTP_Listener_config" path="/api/leads/{email}" allowedMethods="GET" doc:name="GET /api/leads/{email}"/>
+
+        <salesforce:query config-ref="Salesforce_Config" doc:name="Query Lead by Email">
+            <salesforce:salesforce-query>SELECT Id, FirstName, LastName, Email, Company, Phone, Status, LeadSource, CreatedDate FROM Lead WHERE Email = ':email' LIMIT 1</salesforce:salesforce-query>
+            <salesforce:parameters>#[{ email: attributes.uriParams.email }]</salesforce:parameters>
+        </salesforce:query>
+
+        <choice doc:name="Lead Found?">
+            <when expression="#[sizeOf(payload) > 0]">
+                <ee:transform doc:name="Format Lead Response">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+                        %dw 2.0
+                        output application/json
+                        ---
+                        {
+                            leadId:     payload[0].Id,
+                            firstName:  payload[0].FirstName,
+                            lastName:   payload[0].LastName,
+                            email:      payload[0].Email,
+                            company:    payload[0].Company,
+                            phone:      payload[0].Phone,
+                            status:     payload[0].Status,
+                            leadSource: payload[0].LeadSource,
+                            createdDate: payload[0].CreatedDate
+                        }
+                        ]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise>
+                <ee:transform doc:name="404 Not Found">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+                        %dw 2.0
+                        output application/json
+                        ---
+                        { status: 404, message: "Lead not found for email: " ++ attributes.uriParams.email }
+                        ]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus">404</ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </otherwise>
+        </choice>
+    </flow>
+
+</mule>
