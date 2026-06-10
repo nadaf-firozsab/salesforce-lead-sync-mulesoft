@@ -1,3 +1,4 @@
+
 # 🔗 Salesforce Lead Sync API — MuleSoft 4
 
 A MuleSoft 4 integration API that syncs lead data from any external source (web forms, CRMs, etc.) into Salesforce. Handles duplicate detection, lead creation, and lead retrieval with full error handling.
@@ -153,6 +154,8 @@ salesforce-lead-sync/
 ---
 
 ## 👨‍💻 Author
+---
+> 🛠️ *Built as part of my MuleSoft learning journey in 2025*
 
 **Firoz** — MuleSoft Certified Developer  
 [LinkedIn](#) | [GitHub](#)
